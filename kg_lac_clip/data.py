@@ -1,9 +1,49 @@
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from PIL import Image
 from torch.utils.data import Dataset
+
+
+def normalize_negative_texts(row: dict[str, Any]) -> list[dict[str, Any]]:
+    negatives = row.get("negative_texts")
+    if negatives is None:
+        negatives = row.get("hard_negatives")
+    if negatives is None:
+        negatives = row.get("hard_texts")
+    if negatives is None and row.get("hard_text") is not None:
+        negatives = [row["hard_text"]]
+    if negatives is None:
+        negatives = []
+    if isinstance(negatives, (str, dict)):
+        negatives = [negatives]
+
+    normalized = []
+    for item in negatives:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            text = item
+            meta = {}
+        elif isinstance(item, dict):
+            text = item.get("text") or item.get("negative_text") or item.get("hard_text")
+            meta = {k: v for k, v in item.items() if k not in {"text", "negative_text", "hard_text"}}
+        else:
+            text = str(item)
+            meta = {}
+        if text:
+            normalized.append({"text": str(text), **meta})
+    return normalized
+
+
+def get_positive_text(row: dict[str, Any]) -> str:
+    text = row.get("text")
+    if text is None:
+        text = row.get("positive_text")
+    if text is None:
+        raise KeyError("row must contain text or positive_text")
+    return str(text)
 
 
 class JsonlImageTextDataset(Dataset):
@@ -18,8 +58,8 @@ class JsonlImageTextDataset(Dataset):
                 if not line:
                     continue
                 row = json.loads(line)
-                if "image" not in row or "text" not in row:
-                    raise ValueError(f"{self.path}:{line_no} must contain image and text")
+                if "image" not in row or ("text" not in row and "positive_text" not in row):
+                    raise ValueError(f"{self.path}:{line_no} must contain image and text/positive_text")
                 self.rows.append(row)
 
     def __len__(self) -> int:
@@ -31,12 +71,11 @@ class JsonlImageTextDataset(Dataset):
         if self.image_root and not image_path.is_absolute():
             image_path = self.image_root / image_path
         image = Image.open(image_path).convert("RGB")
-        hard_texts = row.get("hard_texts") or []
-        hard_text = hard_texts[0] if hard_texts else None
+        negative_texts = normalize_negative_texts(row)
         return {
             "image": self.preprocess(image),
-            "text": str(row["text"]),
-            "hard_text": hard_text,
+            "text": get_positive_text(row),
+            "negative_texts": negative_texts,
             "image_path": str(image_path),
         }
 
@@ -80,7 +119,8 @@ def collate_image_text(batch: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "images": torch.stack([x["image"] for x in batch]),
         "texts": [x["text"] for x in batch],
-        "hard_texts": [x["hard_text"] for x in batch],
+        "negative_texts": [x["negative_texts"] for x in batch],
+        "hard_texts": [[n["text"] for n in x["negative_texts"]] for x in batch],
         "image_paths": [x["image_path"] for x in batch],
     }
 

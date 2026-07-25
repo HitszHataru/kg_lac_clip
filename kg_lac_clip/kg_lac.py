@@ -151,3 +151,29 @@ class KGLACModel(nn.Module):
         neg = self.forward(images, neg_text).s_final.diag()
         target = torch.ones_like(pos)
         return F.margin_ranking_loss(pos, neg, target, margin=self.config.hard_margin)
+
+    def multi_hard_negative_loss(
+        self,
+        images: torch.Tensor,
+        pos_text: torch.Tensor,
+        neg_text: torch.Tensor,
+        group_ids: torch.Tensor,
+        reduction: str = "mean",
+    ) -> torch.Tensor:
+        pos = self.forward(images, pos_text).s_final.diag()
+        neg = self.forward(images, neg_text).s_final.diag()
+        margins = F.relu(self.config.hard_margin - pos + neg)
+
+        if reduction == "mean":
+            return margins.mean()
+
+        group_losses = []
+        for group_id in torch.unique(group_ids):
+            values = margins[group_ids == group_id]
+            if reduction == "hardest":
+                group_losses.append(values.max())
+            elif reduction == "mean_hardest":
+                group_losses.append(0.5 * (values.mean() + values.max()))
+            else:
+                raise ValueError(f"Unsupported hard negative reduction: {reduction}")
+        return torch.stack(group_losses).mean()

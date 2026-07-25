@@ -11,6 +11,25 @@ from kg_lac_clip import KGLACConfig, KGLACModel
 from kg_lac_clip.data import JsonlImageTextDataset, collate_image_text
 
 
+def flatten_hard_negatives(batch):
+    image_indices = []
+    pos_texts = []
+    neg_texts = []
+    group_ids = []
+
+    for row_idx, negatives in enumerate(batch["negative_texts"]):
+        for neg in negatives:
+            text = neg["text"] if isinstance(neg, dict) else str(neg)
+            if not text:
+                continue
+            image_indices.append(row_idx)
+            pos_texts.append(batch["texts"][row_idx])
+            neg_texts.append(text)
+            group_ids.append(row_idx)
+
+    return image_indices, pos_texts, neg_texts, group_ids
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--train-jsonl", required=True)
@@ -25,6 +44,7 @@ def parse_args():
     parser.add_argument("--local-weight", type=float, default=0.25)
     parser.add_argument("--hard-weight", type=float, default=0.5)
     parser.add_argument("--hard-margin", type=float, default=0.2)
+    parser.add_argument("--hard-reduction", choices=["mean", "hardest", "mean_hardest"], default="mean_hardest")
     parser.add_argument("--freeze-clip", action="store_true", default=True)
     parser.add_argument("--unfreeze-clip", action="store_true")
     parser.add_argument("--pooling", choices=["max", "softmax"], default="max")
@@ -81,15 +101,20 @@ def main():
                 output = model(images, tokens)
                 loss = model.contrastive_loss(output)
 
-                hard_texts = batch["hard_texts"]
-                hard_indices = [i for i, text in enumerate(hard_texts) if text is not None]
+                hard_indices, pos_texts, neg_texts, group_ids = flatten_hard_negatives(batch)
                 if hard_indices:
-                    hard_images = images[hard_indices]
-                    pos_texts = [batch["texts"][i] for i in hard_indices]
-                    neg_texts = [hard_texts[i] for i in hard_indices]
+                    hard_index_tensor = torch.tensor(hard_indices, device=device, dtype=torch.long)
+                    group_id_tensor = torch.tensor(group_ids, device=device, dtype=torch.long)
+                    hard_images = images.index_select(0, hard_index_tensor)
                     pos_tokens = clip.tokenize(pos_texts, truncate=True).to(device)
                     neg_tokens = clip.tokenize(neg_texts, truncate=True).to(device)
-                    hard_loss = model.hard_negative_loss(hard_images, pos_tokens, neg_tokens)
+                    hard_loss = model.multi_hard_negative_loss(
+                        hard_images,
+                        pos_tokens,
+                        neg_tokens,
+                        group_id_tensor,
+                        reduction=args.hard_reduction,
+                    )
                     loss = loss + args.hard_weight * hard_loss
 
             scaler.scale(loss).backward()

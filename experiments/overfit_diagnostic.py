@@ -34,6 +34,8 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--local-weight", type=float, default=0.5)
     parser.add_argument("--hard-weight", type=float, default=0.5)
+    parser.add_argument("--hard-reduction", choices=["mean", "hardest", "mean_hardest"], default="mean_hardest")
+    parser.add_argument("--max-negatives", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--image-batch-size", type=int, default=64)
     parser.add_argument("--text-batch-size", type=int, default=256)
@@ -60,7 +62,7 @@ def main():
     random.shuffle(train_rows)
     train_rows = train_rows[: args.train_size]
     prompts = [make_prompt(x) for x in pairs]
-    hard_map = build_hard_negative_map(pairs)
+    hard_map = build_hard_negative_map(pairs, max_negatives=args.max_negatives)
 
     clip_model, preprocess = clip.load(args.model, device=device, jit=False)
     clip_model.eval()
@@ -95,6 +97,8 @@ def main():
         "lr": args.lr,
         "local_weight": args.local_weight,
         "hard_weight": args.hard_weight,
+        "hard_reduction": args.hard_reduction,
+        "max_negatives": args.max_negatives,
         "losses": losses,
         "metrics_on_training_set": {
             "origin_clip": origin_train,

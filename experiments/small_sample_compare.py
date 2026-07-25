@@ -89,7 +89,7 @@ def load_compositional(dataset_name, root_name):
     return rows, pairs, pair_norm, skipped
 
 
-def build_hard_negative_map(pairs):
+def build_hard_negative_map(pairs, max_negatives=4, max_attr_negatives=2, max_object_negatives=2):
     parsed = []
     for idx, pair in enumerate(pairs):
         norm = normalize_text_label(pair)
@@ -106,11 +106,23 @@ def build_hard_negative_map(pairs):
 
     hard = {}
     for idx, attr, obj, pair in parsed:
-        candidates = [x for x in by_obj[obj] if x[1] != attr]
-        if not candidates:
-            candidates = [x for x in by_attr[attr] if x[2] != obj]
-        if candidates:
-            hard[idx] = make_prompt(candidates[0][3])
+        candidates = []
+        attr_candidates = [x for x in by_obj[obj] if x[1] != attr]
+        object_candidates = [x for x in by_attr[attr] if x[2] != obj]
+        candidates.extend(attr_candidates[:max_attr_negatives])
+        candidates.extend(object_candidates[:max_object_negatives])
+        texts = []
+        seen = set()
+        for candidate in candidates:
+            text = make_prompt(candidate[3])
+            if text in seen:
+                continue
+            seen.add(text)
+            texts.append(text)
+            if len(texts) >= max_negatives:
+                break
+        if texts:
+            hard[idx] = texts
     return hard
 
 
@@ -129,7 +141,7 @@ class ImageTextRows(Dataset):
         return {
             "image": self.preprocess(image),
             "text": row["text"],
-            "hard_text": self.hard_map.get(row["label"]),
+            "negative_texts": [{"text": text} for text in self.hard_map.get(row["label"], [])],
             "label": row["label"],
         }
 
@@ -138,9 +150,23 @@ def collate_train(batch):
     return {
         "images": torch.stack([x["image"] for x in batch]),
         "texts": [x["text"] for x in batch],
-        "hard_texts": [x["hard_text"] for x in batch],
+        "negative_texts": [x["negative_texts"] for x in batch],
         "labels": torch.tensor([x["label"] for x in batch], dtype=torch.long),
     }
+
+
+def flatten_hard_negatives(batch):
+    image_indices = []
+    pos_texts = []
+    neg_texts = []
+    group_ids = []
+    for row_idx, negatives in enumerate(batch["negative_texts"]):
+        for neg in negatives:
+            image_indices.append(row_idx)
+            pos_texts.append(batch["texts"][row_idx])
+            neg_texts.append(neg["text"] if isinstance(neg, dict) else str(neg))
+            group_ids.append(row_idx)
+    return image_indices, pos_texts, neg_texts, group_ids
 
 
 @torch.no_grad()
@@ -241,19 +267,25 @@ def train_kg_lac(model, preprocess, rows, hard_map, device, args):
         for batch in pbar:
             images = batch["images"].to(device, non_blocking=True)
             tokens = clip.tokenize(batch["texts"], truncate=True).to(device)
-            hard_indices = [i for i, text in enumerate(batch["hard_texts"]) if text is not None]
+            hard_indices, pos_texts, neg_texts, group_ids = flatten_hard_negatives(batch)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.cuda.amp.autocast(enabled=device == "cuda"):
                 output = model(images, tokens)
                 loss = model.contrastive_loss(output)
                 if hard_indices:
-                    hard_images = images[hard_indices]
-                    pos_texts = [batch["texts"][i] for i in hard_indices]
-                    neg_texts = [batch["hard_texts"][i] for i in hard_indices]
+                    hard_index_tensor = torch.tensor(hard_indices, device=device, dtype=torch.long)
+                    group_id_tensor = torch.tensor(group_ids, device=device, dtype=torch.long)
+                    hard_images = images.index_select(0, hard_index_tensor)
                     pos_tokens = clip.tokenize(pos_texts, truncate=True).to(device)
                     neg_tokens = clip.tokenize(neg_texts, truncate=True).to(device)
-                    loss = loss + args.hard_weight * model.hard_negative_loss(hard_images, pos_tokens, neg_tokens)
+                    loss = loss + args.hard_weight * model.multi_hard_negative_loss(
+                        hard_images,
+                        pos_tokens,
+                        neg_tokens,
+                        group_id_tensor,
+                        reduction=args.hard_reduction,
+                    )
 
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -276,6 +308,8 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--local-weight", type=float, default=0.25)
     parser.add_argument("--hard-weight", type=float, default=0.5)
+    parser.add_argument("--hard-reduction", choices=["mean", "hardest", "mean_hardest"], default="mean_hardest")
+    parser.add_argument("--max-negatives", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--image-batch-size", type=int, default=64)
     parser.add_argument("--text-batch-size", type=int, default=256)
@@ -305,7 +339,7 @@ def main():
     train_rows = train_rows[: args.train_size]
     test_rows = test_rows[: args.test_size]
     prompts = [make_prompt(x) for x in pairs]
-    hard_map = build_hard_negative_map(pairs)
+    hard_map = build_hard_negative_map(pairs, max_negatives=args.max_negatives)
 
     clip_model, preprocess = clip.load(args.model, device=device, jit=False)
     clip_model.eval()
@@ -339,6 +373,8 @@ def main():
         "lr": args.lr,
         "local_weight": args.local_weight,
         "hard_weight": args.hard_weight,
+        "hard_reduction": args.hard_reduction,
+        "max_negatives": args.max_negatives,
         "losses": losses,
         "metrics": {
             "origin_clip": origin_before,
